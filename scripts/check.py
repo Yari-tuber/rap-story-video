@@ -11,6 +11,9 @@ name = lambda r: SAY.get(r, r)
 
 def check(work):
     D = parse(work)
+    if D["mode"] == "talk":
+        import talk
+        return talk.check(work, D)
     must, tip, rows = [], [], []
     rap = [l for l in D["lines"] if l["kind"] == "rap"]
     if len(rap) < 2:
@@ -113,12 +116,41 @@ def page(path, D):
             rows.append(f'<div class="sec">{html.escape(last)}</div>')
         who = f'<div class="who">{html.escape(l["role"])}</div>'
         if l["kind"] != "rap":
-            rows.append(f'<div class="row talk" data-bar="{"" if l["bar"] is None else l["bar"]}">{who}<div class="line">{html.escape(l["text"])}<i>{"喊出来，占一小节" if l["kind"] == "shout" else "音乐停了再说"}</i></div></div>')
+            rows.append(f'<div class="row talk" data-at="{"" if l["bar"] is None else l["bar"] * 16}">{who}<div class="line">{html.escape(l["text"])}<i>{"喊出来，占一小节" if l["kind"] == "shout" else "音乐停了再说"}</i></div></div>')
             continue
         at = {k: (u, e) for u, k, e in l["grid"]}
         c = COL.get(l["rhyme"], "#777")
         cells = "".join(f'<b class="{"d " if k in (5, 13) else ""}{"end" if k in at and at[k][1] else ""}" data-k="{k}">{html.escape(at[k][0]) if k in at else ""}</b>' for k in range(1, max(16, max(at)) + 1))
         note = "；".join(l["bad"])
-        rows.append(f'<div class="row{" bad" if l["bad"] else ""}" style="--c:{c}" data-bar="{l["bar"]}">{who}<div class="cells">{cells}</div><div class="tag">押 {html.escape(l["rhyme"] or "?")}<span>{l["n"]} 字</span></div>{f"<p>{html.escape(note)}</p>" if note else ""}</div>')
+        rows.append(f'<div class="row{" bad" if l["bad"] else ""}" style="--c:{c}" data-at="{l["bar"] * 16}">{who}<div class="cells">{cells}</div><div class="tag">押 {html.escape(l["rhyme"] or "?")}<span>{l["n"]} 字</span></div>{f"<p>{html.escape(note)}</p>" if note else ""}</div>')
+    _write(path, D, D["bars"], rows, "一行是一小节，一个字占一格。<em>金色两格是军鼓</em>，每句最后一个字要落在第二声军鼓上。颜色一样，就是押同一个韵。")
+
+
+def _write(path, D, bars, rows, how):
     t = (Path(__file__).parent / "grid.tpl.html").read_text(encoding="utf-8-sig")
-    path.write_text(t.replace("%TITLE%", html.escape(D["title"])).replace("%BPM%", f'{D["bpm"]:g}').replace("%BARS%", str(D["bars"])).replace("%ROWS%", "\n".join(rows)), encoding="utf-8")
+    path.write_text(t.replace("%TITLE%", html.escape(D["title"])).replace("%HOW%", how).replace("%BPM%", f'{D["bpm"]:g}').replace("%BARS%", str(bars)).replace("%ROWS%", "\n".join(rows)), encoding="utf-8")
+
+
+def page_talk(path, D, P, H):
+    """说着吵的格子谱：短句半小节、长句一小节，尾字砸在金色那一格。说白处音乐停，练习时跳过去。"""
+    rows, last, at = [], None, 0
+    for l in D["lines"]:
+        if l["section"] != last:
+            last = l["section"]
+            rows.append(f'<div class="sec">{html.escape(last)}</div>')
+        who = f'<div class="who">{html.escape(l["role"])}</div>'
+        if l["kind"] != "rap":
+            at += at // 8 % 2 * 8                       # 说完话从整小节再进
+            rows.append(f'<div class="row talk" data-at="">{who}<div class="line">{html.escape(l["text"])}<i>音乐停了再说</i></div></div>')
+            continue
+        n, u = 8 * (l["size"] or 2), units(l["text"])
+        end = n - 3                                     # 尾字在最后那声军鼓上
+        cells = {end - i: c for i, c in enumerate(reversed(u))}
+        lead = max(0, 1 - min(cells))                   # 字多的，开头几个字要抢在前一格里说
+        c = COL.get(l["rhyme"], "#777")
+        box = "".join(f'<b class="{"d " if k % 8 == 5 else ""}{"end" if k == end else ""}" data-k="{k}">{html.escape(cells.get(k, "")) if k > 1 or not lead else html.escape("".join(cells[j] for j in range(1 - lead, 2)))}</b>' for k in range(1, n + 1))
+        note = "；".join(l["bad"])
+        tone = "一二三四轻"[l["tone"] - 1] + "声" if l["tone"] else ""
+        rows.append(f'<div class="row{" bad" if l["bad"] else ""}{" short" if n == 8 else ""}" style="--c:{c}" data-at="{at}">{who}<div class="cells">{box}</div><div class="tag">{html.escape(l["rhyme"] or "?")} {tone}<span>{l["n"]} 字</span></div>{f"<p>{html.escape(note)}</p>" if note else ""}</div>')
+        at += n + 8 * l.get("rest", 0)
+    _write(path, D, (at + 15) // 16, rows, "长句一行一小节，短句半小节。<em>金色格是军鼓</em>，每句最后一个字砸在上面，前面的字按平常说话的快慢说，不用一格一格卡。颜色一样，就是同一个韵、同一个声调。")

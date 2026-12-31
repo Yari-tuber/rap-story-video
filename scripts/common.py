@@ -32,9 +32,22 @@ def cfg(key, default=None):
     return default
 
 
+def find_rife(p=None):
+    exe = p or cfg("rife") or shutil.which("rife-ncnn-vulkan")
+    if not exe or not Path(exe).is_file():
+        sys.exit((f"找不到补帧程序：{p}\n" if p else "还没有补帧程序。") + "去 https://github.com/nihui/rife-ncnn-vulkan 的 Releases 下载解压，运行时加 --rife <程序的完整路径>。\n不补也能出片：rap.py film <作品目录> --fps 24")
+    return str(exe)
+
+
 def ffmpeg(*a, **k):
     ff = shutil.which("ffmpeg") or sys.exit("找不到 ffmpeg，先装好再来：https://ffmpeg.org/download.html")
     return subprocess.run([ff, "-y", "-v", "error", *map(str, a)], check=True, **k)
+
+
+def ffmpeg_err(*a, **k):
+    """要读 ffmpeg 打出来的测量结果时用"""
+    ff = shutil.which("ffmpeg") or sys.exit("找不到 ffmpeg，先装好再来：https://ffmpeg.org/download.html")
+    return subprocess.run([ff, "-hide_banner", "-nostats", *map(str, a)], capture_output=True, **k).stderr.decode("utf-8", "replace")
 
 
 def load_audio(path, sr=SR, ch=1):
@@ -66,7 +79,7 @@ def parse(work):
     p = Path(work) / "lyrics.md"
     if not p.exists():
         sys.exit(f"找不到 {p}。先运行 rap.py new <作品目录>")
-    D = dict(title="", bpm=92.0, style="", roles={}, lines=[], sections=[])
+    D = dict(title="", bpm=0.0, style="", mode="sing", roles={}, lines=[], sections=[])
     sec = None
     for raw in p.read_text(encoding="utf-8-sig").splitlines():
         s = raw.strip()
@@ -79,6 +92,11 @@ def parse(work):
             if not re.fullmatch(r"\d+(?:\.\d+)?", m[1]) or not 0 < float(m[1]) < float("inf"):
                 sys.exit("lyrics.md 的 bpm 要填正数，例如 - bpm: 92")
             D["bpm"] = float(m.group(1))
+        elif m := re.match(r"-\s*唱法\s*[:：]\s*(.+)", s):
+            D["mode"] = "talk" if re.search(r"说着|吵", m.group(1)) or m.group(1).strip() == "说" else "sing"
+        elif sec and (m := re.match(r"停\s*[:：]\s*(\d+)", s)):
+            if D["lines"]:                      # 空几个半小节，配乐照走（只在「说着吵」里有用）
+                D["lines"][-1]["rest"] = int(m.group(1))
         elif m := re.match(r"-\s*画风\s*[:：]\s*(.+)", s):
             D["style"] = m.group(1).strip()
         elif m := re.match(r"-\s*角色\s*[:：]\s*([^|｜]+)[|｜]\s*(.+)", s):
@@ -90,6 +108,7 @@ def parse(work):
             D["lines"].append(dict(no=len(D["lines"]), role=m.group(1).strip(), kind=kind, text=m.group(3).strip(), section=sec))
     if not D["lines"]:
         sys.exit("lyrics.md 里没有读到歌词。写法：先一行「## 段落名」，下面每句写「角色: 前半句，后半句」")
+    D["bpm"] = D["bpm"] or (132.0 if D["mode"] == "talk" else 92.0)
     bar = 0
     for l in D["lines"]:            # 喊和唱各占一小节；「说」在音乐停下以后，不占
         if not units(l["text"]):

@@ -25,9 +25,9 @@ def split(work, name):
     return src, out / "vocals.wav", out / "drums.wav"
 
 
-def words(work, name, vocal, text):
+def words(work, name, vocal, text, folder="voice"):
     """每个字第几秒开始。先用现成的 voice/<名>.words.json 或 .srt，没有就用对齐模型。"""
-    W = Path(work) / "voice"
+    W = Path(work) / folder
     j = W / f"{name}.words.json"
     if not j.exists() and not (W / f"{name}.srt").exists():
         py = cfg("python") or sys.executable
@@ -35,7 +35,7 @@ def words(work, name, vocal, text):
         tx.write_text(text, encoding="utf-8")
         r = subprocess.run([py, str(Path(__file__).parent / "align.py"), "--audio", str(vocal), "--text", str(tx), "--out", str(j)], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode:
-            sys.exit(f"{name}：没有逐字时间。两个办法任选：\n  1. 用剪映或别的工具识别这首歌，导出字幕存成 voice/{name}.srt\n  2. 装对齐模型：python -m pip install torch transformers（第一次用会下 1.8 GB）\n对齐程序说：{r.stderr.strip()[-300:]}")
+            sys.exit(f"{name}：没有逐字时间。两个办法任选：\n  1. 用剪映或别的工具识别这首歌，导出字幕存成 {folder}/{name}.srt\n  2. 装对齐模型：python -m pip install torch transformers（第一次用会下 1.8 GB）\n对齐程序说：{r.stderr.strip()[-300:]}")
     ev = []
     if j.exists():
         data = json.loads(j.read_text(encoding="utf-8-sig"))
@@ -131,8 +131,12 @@ def whole(work):
     return 0
 
 
-def song(work, first=None, bed_db=-18.0):
+def song(work, first=None, bed_db=None, use=None, shift=None):
     W, D = Path(work), parse(work)
+    if D["mode"] == "talk":
+        import talk
+        return talk.song(work, first, -20 if bed_db is None else bed_db, use, shift)
+    bed_db = -18.0 if bed_db is None else bed_db
     if (W / "voice" / "whole.mp3").exists():
         return whole(work)
     bpm, BAR = D["bpm"], 240 / D["bpm"]

@@ -14,6 +14,10 @@ FONTS = ["C:/Windows/Fonts/msyhbd.ttc", "/System/Library/Fonts/PingFang.ttc", "/
 ease = lambda x: (lambda q: q * q * q * (q * (q * 6 - 15) + 10))(min(1.0, max(0.0, x)))
 
 
+def smooth_key(p, a, b, pick):
+    return [p.stat().st_size, round(a, 3), round(b, 3), pick]
+
+
 class Clip:
     """一段视频：先按要的尺寸拆成图，再按时刻取。"""
     def __init__(s, path, size, tmp):
@@ -88,6 +92,76 @@ def warp(line, clip, W):
     return lambda t: float(np.clip(f(np.clip(t, X[0], X[-1])), 0, clip.len - .02))
 
 
+def sources(work, J):
+    """每句用哪段画面。返回 [(文件, 编号, 从第几句开始)]；没有自己画面的句子接着用上一个镜头（只在「说着吵」里）。"""
+    W, P = Path(work), []
+    for i, l in enumerate(J["lines"]):
+        n = f"{l['no'] + 1:02d}"
+        c, p = W / "clip" / f"{n}.mp4", next((W / "pic" / f"{n}{e}" for e in (".png", ".jpg", ".webp") if (W / "pic" / f"{n}{e}").exists()), None)
+        if c.exists() or p:
+            P.append((c if c.exists() else p, n, i))
+        elif P and J.get("mode") == "talk":
+            P.append(P[-1])
+        else:
+            sys.exit(f"第 {n} 句没有画面：要 pic/{n}.png 或者 clip/{n}.mp4")
+    return P
+
+
+def cut_times(J):
+    """每句从什么时候开始出画面。唱的那条路藏在换气里；说着吵的就在开口那一刻硬切。"""
+    L, cut = J["lines"], [0.0]
+    for a, b in zip(L, L[1:]):
+        z, s = a["chars"][-1]["t"] + .18, b["chars"][0]["t"]
+        cut.append(s - .05 if J.get("mode") == "talk" else max(z + .1, min(s - .06, (z + s) / 2 + .1)))
+    return [(cut[i], cut[i + 1] if i + 1 < len(cut) else J["end"]) for i in range(len(L))]
+
+
+def shots(P, span):
+    """同一段画面连着几句的，合成一个镜头：{编号: (文件, 开始, 结束, 第一句)}"""
+    S = {}
+    for (p, n, i0), (a, b) in zip(P, span):
+        S[n] = (p, S[n][1] if n in S else a, b, i0)
+    return S
+
+
+def timing(W, n, line, clip_len, a, b, talk, picks, lips):
+    """成片里的时刻 → 这段片子里的时刻。picks（pick.json）写了就照它来。"""
+    if n in picks:
+        G = picks[n] if isinstance(picks[n][0], list) else [[*picks[n], b - a]]
+        w = np.cumsum([0] + [g[2] for g in G]) * (b - a) / sum(g[2] for g in G)
+
+        def f(t):
+            t = min(max(t - a, 0), b - a)
+            k = min(int(np.searchsorted(w, t, "right")) - 1, len(G) - 1)
+            return min(clip_len - .02, G[k][0] + (G[k][1] - G[k][0]) * (t - w[k]) / (w[k + 1] - w[k]))
+        return f
+    if lips:
+        return lips
+    if talk:                                    # 尽量原速从头放；不够长才放慢，最慢 0.8 倍
+        r = min(1.0, max(.8, (clip_len - .05) / (b - a)))
+        return lambda t: min(clip_len - .02, max(0, (t - a) * r))
+    return lambda t: min(clip_len - .02, max(0, (t - a + .2) * min(1.35, max(.8, (clip_len - .1) / (b - a + .4)))))
+
+
+class Smooth:
+    """rap.py smooth 补好的帧：一帧对一帧直接放。"""
+    def __init__(s, d, size):
+        s.dir, s.size, s.m = d, size, json.loads((d / "说明.json").read_text(encoding="utf-8"))
+        s.last = (None, None)
+
+    def at(s, q):
+        i = min(s.m["n"] - 1, max(0, q - s.m["q0"]))
+        if s.last[0] != i:
+            im, (w, h) = Image.open(s.dir / f"{i:05d}.jpg").convert("RGB"), s.size
+            k = max(w / im.width, h / im.height)
+            if im.size != (w, h):
+                im = im.resize((round(im.width * k), round(im.height * k)), Image.LANCZOS)
+                x, y = (im.width - w) // 2, (im.height - h) // 2
+                im = im.crop((x, y, x + w, y + h))
+            s.last = (i, im)
+        return s.last[1]
+
+
 def film(work, height=1080, fps=30, out=None, font=None, jobs=3, part=None):
     W, J, D = Path(work), None, parse(work)
     if not (W / "timing.json").exists():
@@ -107,29 +181,28 @@ def film(work, height=1080, fps=30, out=None, font=None, jobs=3, part=None):
         sys.exit("歌词、格子谱和逐字时间不一致，请依次重跑 rap.py check 和 rap.py song")
     size = (round(height * 16 / 9 / 2) * 2, height)
     tmp = W / "_帧"
-    L, S, P = J["lines"], [], []
-    foc = json.loads((W / "focus.json").read_text(encoding="utf-8-sig")) if (W / "focus.json").exists() else {}
-    for l in L:
-        n = f"{l['no'] + 1:02d}"
-        c, p = W / "clip" / f"{n}.mp4", next((W / "pic" / f"{n}{e}" for e in (".png", ".jpg", ".webp") if (W / "pic" / f"{n}{e}").exists()), None)
-        if not c.exists() and not p:
-            sys.exit(f"第 {n} 句没有画面：要 pic/{n}.png 或者 clip/{n}.mp4")
-        P.append((c if c.exists() else p, n))
-    BAR, SIX = J["bar"], J["bar"] / 16
-    cut = [0.0]
-    for a, b in zip(L, L[1:]):                    # 换场藏在两句之间换气的那半秒里
-        z, s = a["chars"][-1]["t"] + .18, b["chars"][0]["t"]
-        cut.append(max(z + .1, min(s - .06, (z + s) / 2 + .1)))
-    end = J["end"]
-    span = [(cut[i], cut[i + 1] if i + 1 < len(cut) else end) for i in range(len(L))]
-    for l, (p, n), (a, b) in zip(L, P, span):
-        S.append(Clip(p, size, tmp) if p.suffix == ".mp4" else Still(p, size, l, foc.get(n, [.5, .45]), a, b))
-    maps = []
-    for l, s, (a, b) in zip(L, S, span):
-        if isinstance(s, Still):
-            maps.append(lambda t: t)
-        else:
-            maps.append(warp(l, s, W) or (lambda t, a=a, b=b, n=s.len: min(n - .02, max(0, (t - a + .2) * min(1.35, max(.8, (n - .1) / (b - a + .4)))))))
+    talk, L = J.get("mode") == "talk", J["lines"]
+    rd = lambda f: json.loads((W / f).read_text(encoding="utf-8-sig")) if (W / f).exists() else {}
+    foc, picks = rd("focus.json"), rd("pick.json")
+    P, span, end = sources(W, J), cut_times(J), J["end"]
+    H, own = shots(P, span), {}
+    for n, (p, a, b, i0) in H.items():
+        if p.suffix != ".mp4":
+            own[n] = (Still(p, size, L[i0], foc.get(n, [.5, .45]), a, b), lambda t: t)
+            continue
+        sm = W / "smooth" / n
+        if (sm / "说明.json").exists():
+            s = Smooth(sm, size)
+            if s.m["fps"] == fps and s.m["key"] == smooth_key(p, a, b, picks.get(n)):
+                own[n] = (s, lambda t: round(t * fps))
+                continue
+            if part is None:
+                print(f"· 第 {n} 句补过的帧和现在的时间或帧率对不上，先用原片。重跑 rap.py smooth --fps {fps}")
+        s = Clip(p, size, tmp)
+        if part is None and talk and n not in picks and s.len < (b - a) * .8 - .1:
+            print(f"· 第 {n} 句的片子只有 {s.len:.1f} 秒，这个镜头要 {b - a:.1f} 秒，放慢到八成后面还会停住。重出长一点的，或者中间再加一个镜头")
+        own[n] = (s, timing(W, n, L[i0], s.len, a, b, talk, picks, None if talk else warp(L[i0], s, W)))
+    S, maps = [own[n][0] for _, n, _ in P], [own[n][1] for _, n, _ in P]
     fp = font or next((f for f in FONTS if Path(f).exists()), None) or sys.exit("找不到中文字体，加 --font <字体文件>")
     try:
         F = ImageFont.truetype(fp, round(height * .05))
@@ -137,7 +210,7 @@ def film(work, height=1080, fps=30, out=None, font=None, jobs=3, part=None):
         sys.exit(f"无法打开中文字体 {fp}，请用 --font 指定有效的字体文件")
     fr = W / (out or f"成片_{height}p.mp4")
     vid = ["-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-c:v", "libx264", "-crf", "16", "-preset", "fast", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
-    sub, TR = [_sub(l, G[l["no"]], F, size) for l in L], .42
+    sub, TR = [_sub(l, G[l["no"]], F, size, talk) for l in L], 0 if talk else .42
     N = max(1, int(np.ceil(end * fps)))
     jobs = min(jobs, N)
     if part is None and jobs > 1:                       # 切成几段同时渲，再无损接起来
@@ -163,7 +236,7 @@ def film(work, height=1080, fps=30, out=None, font=None, jobs=3, part=None):
         t = q / fps
         i = max(k for k in range(len(L)) if span[k][0] <= t + TR / 2 or k == 0)
         im = S[i].at(maps[i](t))
-        if i and t < span[i][0] + TR / 2:
+        if TR and i and t < span[i][0] + TR / 2:
             e = ease((t - span[i][0] + TR / 2) / TR)
             old = S[i - 1].at(maps[i - 1](t))
             if paper[i] != paper[i - 1]:      # 换韵：新背景从上面放下来
@@ -178,8 +251,8 @@ def film(work, height=1080, fps=30, out=None, font=None, jobs=3, part=None):
         im = im.copy()
         k = max((k for k in range(len(L)) if L[k]["chars"][0]["t"] - .12 <= t), default=None)
         if k is not None:
-            stop = min(L[k]["chars"][-1]["t"] + .9, L[k + 1]["chars"][0]["t"] - .14 if k + 1 < len(L) else end)
-            a = min(ease((t - L[k]["chars"][0]["t"] + .12) / .16), ease((stop - t) / .12))
+            stop = min(L[k]["chars"][-1]["t"] + .9, L[k + 1]["chars"][0]["t"] - (.05 if talk else .14) if k + 1 < len(L) else end)      # 换镜头时上一句的字要收掉，不挂到别人脸上
+            a = min(ease((t - L[k]["chars"][0]["t"] + .12) / .16), ease((stop - t) / (.06 if talk else .12)))
             if a > 0:
                 _draw(im, sub[k], L[k], t, a)
         ff.stdin.write(im.tobytes())
@@ -203,7 +276,7 @@ def _over(old, new, at, size, vert):
     return c
 
 
-def _sub(l, g, F, size):
+def _sub(l, g, F, size, talk=False):
     """字幕一行，不带标点。唱到哪个字哪个字亮；押韵的字（前半句尾、后半句尾）变成金色。"""
     s = re.sub(r"[，,。！!？?、；;：:…]+", " ", l["text"]).strip()
     f = F
@@ -212,7 +285,7 @@ def _sub(l, g, F, size):
         f = F.font_variant(size=int(F.size * size[0] * .86 / w))
         w = f.getlength(s)
     x0, C, j, prev = (size[0] - w) / 2, [], -1, ""
-    ends = {m.end() - 1 for m in re.finditer(r"\S+", s)} if l["kind"] == "rap" else set()
+    ends = set() if l["kind"] != "rap" else {len(s) - 1} if talk else {m.end() - 1 for m in re.finditer(r"\S+", s)}
     for i, ch in enumerate(s):
         if ch == " ":
             prev = ch

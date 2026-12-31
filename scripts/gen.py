@@ -47,7 +47,22 @@ def keep(p, data):
 def gen(a):
     W, k, t = Path(a.work), key(a.api, a.key_file), time.time()
     gh = {"x-goog-api-key": k, "Api-Revision": "2026-05-20"}
-    if a.what == "whole":
+    if a.what == "take":
+        if a.api != "elevenlabs" or not a.name or not a.voice:
+            sys.exit("用法：rap.py gen <作品目录> take <组名> --api elevenlabs --voice <声音编号> [--takes 4]，组名看 say/组.json")
+        from talk import TAG, _read, _sub
+        p = W / "say" / "组.json"
+        g = next((q for q in json.loads(p.read_text(encoding="utf-8")) if q["id"] == a.name), None) if p.exists() else None
+        if not g:
+            sys.exit(f"say/组.json 里没有「{a.name}」，先运行 rap.py say，再照里面的组名写")
+        text = (a.tag if a.tag is not None else TAG if g["kind"] == "rap" else "") + " " + _sub(g["text"], _read(W))
+        (W / "take").mkdir(exist_ok=True)
+        i = 1
+        for _ in range(a.takes):                        # 接着往后编号，不覆盖录过的
+            while (W / "take" / f"{a.name}_{i}.mp3").exists():
+                i += 1
+            keep(W / "take" / f"{a.name}_{i}.mp3", call(f"https://api.elevenlabs.io/v1/text-to-speech/{a.voice}?output_format=mp3_44100_128", {"xi-api-key": k}, dict(text=text.strip(), model_id="eleven_v4", voice_settings=dict(stability=.5)), raw=True))
+    elif a.what == "whole":
         if a.api != "elevenlabs":
             sys.exit("整首现在只接了 ElevenLabs")
         plan = json.loads((W / "sing" / "whole.json").read_text(encoding="utf-8-sig"))
@@ -58,6 +73,8 @@ def gen(a):
             sys.exit("voice 后面写角色名")
         out = W / "voice" / f"{a.name if a.what == 'voice' else 'bed'}.mp3"
         src = W / "sing" / (f"{a.name}.txt" if a.what == "voice" else "score.txt")
+        if a.what == "bed" and (W / "say" / "配乐.txt").exists():
+            src = W / "say" / "配乐.txt"
         if not src.exists():
             sys.exit(f"找不到 {src}，先运行 rap.py sing")
         if a.api == "gemini":
@@ -67,7 +84,8 @@ def gen(a):
             keep(out, base64.b64decode(v["data"]))
         else:
             sj = W / "sing" / "score.json"
-            body = dict(model_id="music_v2_5", composition_plan=json.loads(sj.read_text(encoding="utf-8-sig"))) if a.what == "bed" else dict(model_id="music_v2_5", prompt=src.read_text(encoding="utf-8-sig"), music_length_ms=40000)
+            talk_bed = W / "say" / "配乐.txt"
+            body = dict(model_id="music_v2_5", prompt=talk_bed.read_text(encoding="utf-8").split("（贴到")[0], music_length_ms=36000) if a.what == "bed" and talk_bed.exists() else dict(model_id="music_v2_5", composition_plan=json.loads(sj.read_text(encoding="utf-8-sig"))) if a.what == "bed" else dict(model_id="music_v2_5", prompt=src.read_text(encoding="utf-8-sig"), music_length_ms=40000)
             keep(out, call("https://api.elevenlabs.io/v1/music", {"xi-api-key": k}, body, raw=True))
         for old in (W / "voice" / f"{out.stem}.words.json",):       # 换了新歌，旧的逐字时间作废
             if old.exists():
